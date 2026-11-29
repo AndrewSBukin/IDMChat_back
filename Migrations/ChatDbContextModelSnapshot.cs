@@ -661,6 +661,11 @@ namespace IDMChat.Migrations
                         .HasMaxLength(100)
                         .HasColumnType("nvarchar(100)");
 
+                    b.Property<string>("idm")
+                        .IsRequired()
+                        .HasMaxLength(8)
+                        .HasColumnType("nvarchar(8)");
+
                     b.HasKey("RoleId", "SectionKey");
 
                     b.HasIndex("SectionKey");

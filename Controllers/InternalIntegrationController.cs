@@ -103,6 +103,7 @@ namespace IDMChat.Controllers
                     cleanName,
                     currentCache?.AvatarUrl,
                     currentCache?.CustomStatus,
+                    currentCache?.idm,
                     currentCache?.LastSeenAt ?? DateTime.MinValue,
                     id,
                     isActive: isblocked == 0 // Метод кэша сам допишет "[Блокирован]" в RAM

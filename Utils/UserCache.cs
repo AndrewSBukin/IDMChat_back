@@ -10,6 +10,7 @@ namespace IDMChat.Utils
             Guid Id,
             string DisplayName,
             string? AvatarUrl,
+            string? idm,
             string? CustomStatus,
             DateTime LastSeenAt,
             int? IdmUserId,
@@ -66,9 +67,9 @@ namespace IDMChat.Utils
                 }
             }
         }
-        public void AddOrUpdateUser(Guid userId, string displayName, string? avatarUrl, string? customStatus, DateTime lasSeenAt, int? idmUserId = null, bool isActive = true)
+        public void AddOrUpdateUser(Guid userId, string displayName, string? avatarUrl, string? customStatus, string? idm, DateTime lasSeenAt, int? idmUserId = null, bool isActive = true)
         {
-            _userData[userId] = new CachedUser(userId, displayName + (isActive ? "" : " [Блокирован]"), avatarUrl, customStatus, lasSeenAt, idmUserId, isActive);
+            _userData[userId] = new CachedUser(userId, displayName + (isActive ? "" : " [Блокирован]"), avatarUrl, idm, customStatus, lasSeenAt, idmUserId, isActive);
             if (idmUserId.HasValue)
             {
                 _idmToGuidMap[idmUserId.Value] = userId;

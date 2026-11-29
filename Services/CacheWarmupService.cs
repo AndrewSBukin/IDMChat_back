@@ -27,7 +27,7 @@ namespace IDMChat.Services
                 var db = scope.ServiceProvider.GetRequiredService<ChatDbContext>();
 
                 var users = await db.Users
-                    .Select(u => new UserCache.CachedUser(u.Id, u.DisplayName, u.AvatarUrl, u.CustomStatus, u.LastSeenAt, u.IdmUserId, u.IsActive))
+                    .Select(u => new UserCache.CachedUser(u.Id, u.DisplayName, u.AvatarUrl, u.idm, u.CustomStatus, u.LastSeenAt, u.IdmUserId, u.IsActive))
                     .ToListAsync(cancellationToken);
 
                 _userCache.InitializeAllUsers(users);

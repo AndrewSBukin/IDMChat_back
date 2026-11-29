@@ -137,7 +137,7 @@ public class AuthController : ControllerBase
         }
 
         await _dbContext.SaveChangesAsync(ct);
-        _userCache.AddOrUpdateUser(localUser.Id, localUser.DisplayName, localUser.AvatarUrl, localUser.CustomStatus, localUser.LastSeenAt, localUser.IdmUserId, localUser.IsActive);
+        _userCache.AddOrUpdateUser(localUser.Id, localUser.DisplayName, localUser.AvatarUrl, localUser.CustomStatus, localUser.idm, localUser.LastSeenAt, localUser.IdmUserId, localUser.IsActive);
 
 
         // TODO: check if user is active in 
@@ -438,7 +438,7 @@ public class AuthController : ControllerBase
         if (user == null) return NotFound();
 
         var localUser = user;
-        _userCache.AddOrUpdateUser(localUser.Id, localUser.DisplayName, localUser.AvatarUrl, localUser.CustomStatus, localUser.LastSeenAt, localUser.IdmUserId, localUser.IsActive);
+        _userCache.AddOrUpdateUser(localUser.Id, localUser.DisplayName, localUser.AvatarUrl, localUser.CustomStatus, localUser.idm, localUser.LastSeenAt, localUser.IdmUserId, localUser.IsActive);
 
 
         // TODO: check if user is active in 

@@ -68,6 +68,7 @@ namespace IDMChat.Services
 
             // 🔥 УДАЛЕН ЗАПРОС К _db.Users. Вместо него берем имя напрямую из вашего кэша в памяти
             string fullName = _userCache.GetDisplayName(userId) ?? "Сотрудник";
+            string useidm = _userCache.GetUser(userId)?.idm ?? "-";
 
             var roleId = userProfileData?.RoleId;
 
@@ -82,7 +83,7 @@ namespace IDMChat.Services
                 .ToListAsync(ct);
 
             var roleSections = roleId != null
-                ? await _db.RoleSections.Where(rs => rs.RoleId == roleId.Value).Select(rs => rs.SectionKey).ToListAsync(ct)
+                ? await _db.RoleSections.Where(rs => rs.RoleId == roleId.Value).Where(x => x.idm == "All" || x.idm == useidm).Select(rs => rs.SectionKey).ToListAsync(ct)
                 : new List<string>();
 
             var userSectionOverrides = await _db.UserSectionOverrides

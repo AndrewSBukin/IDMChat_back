@@ -62,6 +62,8 @@ namespace IDMChat.Models
         [MaxLength(100)]
         public string SectionKey { get; set; } = null!;
         public Section Section { get; set; } = null!;
+        [MaxLength(8)]
+        public string idm { get; set; } = null!;
     }
 
     public class RolePermission
