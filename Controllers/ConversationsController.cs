@@ -3004,13 +3004,27 @@ namespace IDMChat.Controllers
                 return StatusCode(403, new { error = new { code = "ACCESS_DENIED", message = "Вы не являетесь участником этого чата" } });
             }
 
-            // 3. Формируем выражение для полнотекстового индекса MSSQL (Регистронезависимость гарантируется СУБД)
-            string formattedFtsQuery = $"\"{trimmedQuery}*\"";
+            // 3. Поиск: полнотекстовый индекс ИДЁТ В ПАРЕ С LIKE.
+            //    FTS даёт совпадения по словоформам (стемминг), НО не видит стоп-слова — например,
+            //    «получено» для русского движка является Noise Word и вообще не попадает в индекс,
+            //    поэтому CONTAINS "полу*" ничего не находит. LIKE '%...%' гарантирует поиск
+            //    произвольной подстроки в исходном тексте (в т.ч. внутри стоп-слов).
+            var ftsTerm = string.Concat(trimmedQuery.Where(c => char.IsLetterOrDigit(c) || char.IsWhiteSpace(c))).Trim();
+            bool useFts = !string.IsNullOrEmpty(ftsTerm);
+            string formattedFtsQuery = $"\"{ftsTerm}*\"";
+
+            // Экранируем wildcard-символы LIKE, чтобы поиск был буквальным
+            var escapedForLike = trimmedQuery
+                .Replace("[", "[[]")
+                .Replace("%", "[%]")
+                .Replace("_", "[_]");
+            var likePattern = $"%{escapedForLike}%";
 
             // Базовый LINQ-запрос для поиска совпадений по контенту
             var baseQuery = _db.Messages
                 .Where(m => m.ConversationId == id && !m.IsDeleted && m.Type == MessageType.Text) // Ищем только текстовые по ТЗ (фаза 1)
-                .Where(m => EF.Functions.Contains(m.Text, formattedFtsQuery));
+                .Where(m => (useFts && EF.Functions.Contains(m.Text, formattedFtsQuery))
+                            || EF.Functions.Like(m.Text, likePattern));
 
             // 4. Считаем общее количество совпадений в чате (для счетчика "N из M")
             var totalCount = await baseQuery.CountAsync(ct);
