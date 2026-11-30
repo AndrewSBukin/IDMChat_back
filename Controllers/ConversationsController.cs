@@ -1343,8 +1343,6 @@ namespace IDMChat.Controllers
             [FromQuery] long? after = null,   // загрузить НОВЕЕ
             CancellationToken ct = default)
         {
-            limit = Math.Min(limit, 100);
-
             var userId = HttpContext.GetCurrentUserId();
 
             var chat = await _chatCache.GetConversationAsync(conversationId);
@@ -1352,6 +1350,24 @@ namespace IDMChat.Controllers
             {
                 return NotFound(new { error = new { code = "NOT_MEMBER", message = "Вы не участник чата" } });
             }
+
+            return Ok(await LoadMessagesAsync(conversationId, userId, chat, limit, before, after, ct));
+        }
+
+        /// <summary>
+        /// Общий конвейер чтения сообщений: используется и списком GET /messages,
+        /// и точечным GET /messages/{messageId} — формат DTO у них гарантированно совпадает.
+        /// </summary>
+        private async Task<MessagesDto> LoadMessagesAsync(
+            Guid conversationId,
+            Guid userId,
+            CachedConversation chat,
+            int limit,
+            long? before,
+            long? after,
+            CancellationToken ct)
+        {
+            limit = Math.Min(limit, 100);
 
             IQueryable<Message> query = _db.Messages
                 .Where(m => m.ConversationId == conversationId && !m.IsDeleted);
@@ -1585,11 +1601,37 @@ namespace IDMChat.Controllers
                 messageDtos = messageDtos.OrderBy(m => m.id).ToList();
             }
 
-            return Ok(new MessagesDto
+            return new MessagesDto
             {
                 messages = messageDtos,
                 has_more = hasMore
-            });
+            };
+        }
+
+        /// <summary>
+        /// Получить одно сообщение по id. Ответ — ровно формат элемента списка GET /messages
+        /// (используется тот же конвейер LoadMessagesAsync).
+        /// </summary>
+        [HttpGet("{conversationId}/messages/{messageId}")]
+        public async Task<IActionResult> GetMessage(Guid conversationId, long messageId, CancellationToken ct = default)
+        {
+            var userId = HttpContext.GetCurrentUserId();
+
+            var chat = await _chatCache.GetConversationAsync(conversationId);
+            if (chat == null || !chat.IsMember(userId))
+            {
+                return NotFound(new { error = new { code = "NOT_MEMBER", message = "Вы не участник чата" } });
+            }
+
+            // before = messageId + 1 с лимитом 1 вернёт первым именно это сообщение,
+            // если оно существует в этом чате и не удалено.
+            var result = await LoadMessagesAsync(conversationId, userId, chat, limit: 1, before: messageId + 1, after: null, ct);
+
+            var message = result.messages.FirstOrDefault(m => m.id == messageId);
+            if (message == null)
+                return NotFound(new { error = new { code = "MESSAGE_NOT_FOUND", message = "Сообщение не найдено" } });
+
+            return Ok(message);
         }
 
 
