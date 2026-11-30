@@ -2651,6 +2651,9 @@ namespace IDMChat.Controllers
                 reaction = response
             });
 
+            // Если реакция стояла на последнем сообщении — обновляем списки чатов участников
+            await SendConversationUpdatedIfLastMessageAsync(conversationId, messageId);
+
             return Ok(response);
         }
 
@@ -2688,7 +2691,41 @@ namespace IDMChat.Controllers
                 userId = currentUserId
             });
 
+            // Если реакция снималась с последнего сообщения — обновляем списки чатов участников
+            await SendConversationUpdatedIfLastMessageAsync(conversationId, messageId);
+
             return NoContent(); // 204 по ТЗ
+        }
+
+        /// <summary>
+        /// Если реакция менялась на ПОСЛЕДНЕМ сообщении чата — рассылаем conversation_updated
+        /// персонально всем участникам. Clients.User доставляет событие на ВСЕ подключённые сессии
+        /// пользователя, включая сессии с открытым списком чатов, которые не вызывали JoinConversation.
+        /// Payload собирается стандартным BuildConversationUpdatedDto: полный last_message с актуальным
+        /// массивом reactions, персональные unread_count/упоминания; время сообщения (updated_at)
+        /// и порядок чатов не меняются — реакции не трогают UpdatedAt ни сообщения, ни беседы.
+        /// </summary>
+        private async Task SendConversationUpdatedIfLastMessageAsync(Guid conversationId, long messageId, CancellationToken ct = default)
+        {
+            var conversation = await _db.Conversations.AsNoTracking()
+                .FirstOrDefaultAsync(c => c.Id == conversationId, ct);
+
+            // Обновление отправляем только если реакция менялась на последнем сообщении чата
+            if (conversation == null || conversation.LastMessageId != messageId)
+                return;
+
+            var memberIds = await _db.ConversationMembers
+                .Where(cm => cm.ConversationId == conversationId)
+                .Select(cm => cm.UserId)
+                .ToListAsync(ct);
+
+            foreach (var memberId in memberIds)
+            {
+                // Персональный DTO под каждого получателя: его счётчики, имя собеседника для direct-чатов,
+                // актуальные реакции последнего сообщения (реакция уже сохранена/удалена в БД)
+                var dtoForMember = await BuildConversationUpdatedDto(conversation, memberId, ct);
+                _ = _hubContext.Clients.User(memberId.ToString()).SendAsync("conversation_updated", dtoForMember, ct);
+            }
         }
 
         // 10.3 Получить список реакций на сообщение
