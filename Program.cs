@@ -116,6 +116,7 @@ namespace IDMChat
                         "http://localhost:3000",
                         "http://localhost:55975",
                         "https://idmbb.ru:8091",
+                        "https://idmbb.ru:8092",
                         "http://idmbb.ru:8090")
                                     .AllowAnyMethod()
                                     .AllowAnyHeader()
