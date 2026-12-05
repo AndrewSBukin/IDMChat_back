@@ -1882,7 +1882,7 @@ namespace IDMChat.Controllers
             message.UpdatedAt = DateTime.UtcNow;
 
             // 4. Если это было последнее сообщение — обновляем LastMessage в Conversation
-            if (message.Id == message.Conversation.LastMessageId)
+            if (message.Id == message.Conversation?.LastMessageId)
             {
                 // Найти предыдущее сообщение
                 var prevMessage = await _db.Messages
