@@ -52,7 +52,10 @@ namespace IDMChat
             builder.Services.AddHttpClient();
             builder.Services.AddHttpClient<IIdmApiClient, IdmApiClient>(client =>
             {
-                client.BaseAddress = new Uri(builder.Configuration["Idm:BaseUrl"] ?? "https://idmbb.ru:8085"); // Мастер-URL ИДМ
+                // Мастер-URL ИДМ из настроек; при некорректном/пустом значении — фолбэк на прод, чтобы приложение не падало на старте.
+                client.BaseAddress = Uri.TryCreate(builder.Configuration["Idm:BaseUrl"], UriKind.Absolute, out var idmUri)
+                    ? idmUri
+                    : new Uri("https://idmbb.ru:8085");
                 client.DefaultRequestHeaders.Add("X-Internal-Api-Key", "SuperSecretKey_IdmToChat_2026_SecureToken!");
                 client.DefaultRequestHeaders.Add("Accept", "application/json");
             });
