@@ -1,4 +1,4 @@
-﻿using Asp.Versioning;
+using Asp.Versioning;
 using Google.Apis.Http;
 using IDMChat.DTO;
 using IDMChat.Middleware;
@@ -112,12 +112,18 @@ public class AuthController : ControllerBase
 
             var roleMap = await _dbContext.IdmRoleMap.FirstOrDefaultAsync(x => x.IdmRole == idmResult.Role);
 
+            // Назначаем пользователю роль из каталога Roles по RoleCode из IdmRoleMap.
+            // Раньше RoleId оставался null, поэтому у нового пользователя не было ни прав (permissions), ни секций меню (menu).
+            var chatRole = roleMap != null
+                ? await _dbContext.Roles.FirstOrDefaultAsync(r => r.Code == roleMap.RoleCode)
+                : null;
+
             var defaultProfile = new UserProfile
             {
                 UserId = localUser.Id,
-                RoleId = null,
-                DefaultSectionKey = roleMap.DefaultSectionKey,
-                ClubLandingSectionKey = roleMap.ClubLandingSectionKey
+                RoleId = chatRole?.Id,
+                DefaultSectionKey = roleMap?.DefaultSectionKey,
+                ClubLandingSectionKey = roleMap?.ClubLandingSectionKey
             };
             _dbContext.UserProfiles.Add(defaultProfile);
         }
@@ -134,6 +140,29 @@ public class AuthController : ControllerBase
             localUser.IdmRole = idmResult.Role;
             localUser.Role = MapIdmRoleToChatRole(idmResult.Role);
             localUser.idm = idmResult.CompanyCode;
+
+            // Backfill: пользователи, созданные до фикса, могли остаться без роли (UserProfile.RoleId = null)
+            // — тогда у них пустые permissions/menu. Назначаем роль по IdmRoleMap, если её ещё нет.
+            var profileB = await _dbContext.UserProfiles.FirstOrDefaultAsync(up => up.UserId == localUser.Id, ct);
+            if (profileB == null || profileB.RoleId == null)
+            {
+                var roleMapB = await _dbContext.IdmRoleMap.FirstOrDefaultAsync(x => x.IdmRole == idmResult.Role, ct);
+                var chatRoleB = roleMapB != null
+                    ? await _dbContext.Roles.FirstOrDefaultAsync(r => r.Code == roleMapB.RoleCode, ct)
+                    : null;
+                if (chatRoleB != null)
+                {
+                    if (profileB == null)
+                    {
+                        profileB = new UserProfile { UserId = localUser.Id };
+                        _dbContext.UserProfiles.Add(profileB);
+                    }
+                    profileB.RoleId = chatRoleB.Id;
+                    if (string.IsNullOrEmpty(profileB.DefaultSectionKey)) profileB.DefaultSectionKey = roleMapB?.DefaultSectionKey;
+                    if (string.IsNullOrEmpty(profileB.ClubLandingSectionKey)) profileB.ClubLandingSectionKey = roleMapB?.ClubLandingSectionKey;
+                    _authContextService.InvalidateCache(localUser.Id);
+                }
+            }
         }
 
         await _dbContext.SaveChangesAsync(ct);
@@ -177,6 +206,11 @@ public class AuthController : ControllerBase
                 await clubSyncService.SyncUserClubsAsync(localUser.Id, idmClubs, CancellationToken.None);
             }
         }
+
+        // После синхронизации клубов перечитываем контекст, чтобы в первом логине
+        // ответ сразу содержал актуальные clubs (иначе clubs остаётся пустым до повторного входа).
+        if (localUser.IdmUserId.HasValue)
+            authContext = await _authContextService.GetContextAsync(localUser.Id, ct);
 
         // Генерируем токены
         var userDto = new UserDto
@@ -478,6 +512,11 @@ public class AuthController : ControllerBase
                 await clubSyncService.SyncUserClubsAsync(localUser.Id, idmClubs, CancellationToken.None);
             }
         }
+
+        // После синхронизации клубов перечитываем контекст, чтобы в первом логине
+        // ответ сразу содержал актуальные clubs (иначе clubs остаётся пустым до повторного входа).
+        if (localUser.IdmUserId.HasValue)
+            authContext = await _authContextService.GetContextAsync(localUser.Id, ct);
 
         // Генерируем токены
         var userDto = new UserDto

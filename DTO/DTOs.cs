@@ -244,6 +244,19 @@ namespace IDMChat.DTO
         public List<UserMention> mentions { get; set; } = new();
     }
 
+    public class DeleteMessagesRequest
+    {
+        [Required]
+        [MinLength(1)]
+        public List<long> message_ids { get; set; } = new();
+    }
+
+    public class DeleteMessagesResult
+    {
+        public List<long> deleted_ids { get; set; } = new();
+        public List<long> skipped_ids { get; set; } = new();
+    }
+
     // Response DTOs
     public class ConversationsResponse
     {

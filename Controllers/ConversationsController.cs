@@ -1343,8 +1343,6 @@ namespace IDMChat.Controllers
             [FromQuery] long? after = null,   // загрузить НОВЕЕ
             CancellationToken ct = default)
         {
-            limit = Math.Min(limit, 100);
-
             var userId = HttpContext.GetCurrentUserId();
 
             var chat = await _chatCache.GetConversationAsync(conversationId);
@@ -1352,6 +1350,24 @@ namespace IDMChat.Controllers
             {
                 return NotFound(new { error = new { code = "NOT_MEMBER", message = "Вы не участник чата" } });
             }
+
+            return Ok(await LoadMessagesAsync(conversationId, userId, chat, limit, before, after, ct));
+        }
+
+        /// <summary>
+        /// Общий конвейер чтения сообщений: используется и списком GET /messages,
+        /// и точечным GET /messages/{messageId} — формат DTO у них гарантированно совпадает.
+        /// </summary>
+        private async Task<MessagesDto> LoadMessagesAsync(
+            Guid conversationId,
+            Guid userId,
+            CachedConversation chat,
+            int limit,
+            long? before,
+            long? after,
+            CancellationToken ct)
+        {
+            limit = Math.Min(limit, 100);
 
             IQueryable<Message> query = _db.Messages
                 .Where(m => m.ConversationId == conversationId && !m.IsDeleted);
@@ -1585,11 +1601,37 @@ namespace IDMChat.Controllers
                 messageDtos = messageDtos.OrderBy(m => m.id).ToList();
             }
 
-            return Ok(new MessagesDto
+            return new MessagesDto
             {
                 messages = messageDtos,
                 has_more = hasMore
-            });
+            };
+        }
+
+        /// <summary>
+        /// Получить одно сообщение по id. Ответ — ровно формат элемента списка GET /messages
+        /// (используется тот же конвейер LoadMessagesAsync).
+        /// </summary>
+        [HttpGet("{conversationId}/messages/{messageId}")]
+        public async Task<IActionResult> GetMessage(Guid conversationId, long messageId, CancellationToken ct = default)
+        {
+            var userId = HttpContext.GetCurrentUserId();
+
+            var chat = await _chatCache.GetConversationAsync(conversationId);
+            if (chat == null || !chat.IsMember(userId))
+            {
+                return NotFound(new { error = new { code = "NOT_MEMBER", message = "Вы не участник чата" } });
+            }
+
+            // before = messageId + 1 с лимитом 1 вернёт первым именно это сообщение,
+            // если оно существует в этом чате и не удалено.
+            var result = await LoadMessagesAsync(conversationId, userId, chat, limit: 1, before: messageId + 1, after: null, ct);
+
+            var message = result.messages.FirstOrDefault(m => m.id == messageId);
+            if (message == null)
+                return NotFound(new { error = new { code = "MESSAGE_NOT_FOUND", message = "Сообщение не найдено" } });
+
+            return Ok(message);
         }
 
 
@@ -1865,8 +1907,9 @@ namespace IDMChat.Controllers
         {
             var userId = HttpContext.GetCurrentUserId();
 
-            // 1. Находим сообщение
-            var message = await _db.Messages.Include(m => m.Conversation).AsTracking()
+            // 1. Находим сообщение (трекинг нужен для soft delete). Чат грузим отдельным запросом ниже —
+            // на навигацию message.Conversation не полагаемся.
+            var message = await _db.Messages.AsTracking()
                 .FirstOrDefaultAsync(m => m.Id == messageId && m.ConversationId == id, ct);
 
             if (message == null)
@@ -1881,8 +1924,23 @@ namespace IDMChat.Controllers
             //message.Text = "[Сообщение удалено]";
             message.UpdatedAt = DateTime.UtcNow;
 
+            // Чат загружаем ОТДЕЛЬНЫМ явным запросом, а не через навигацию message.Conversation:
+            // так метод не зависит от Include/трекинга и не падает, даже если навигация по какой-то
+            // причине не загрузилась (старая сборка без Include, неконсистентные данные в БД и т.п.).
+            // Members тоже грузим — они используются ниже для рассылки conversation_updated.
+            var conversation = await _db.Conversations
+                .AsTracking()
+                .Include(c => c.Members)
+                .FirstOrDefaultAsync(c => c.Id == id, ct);
+
             // 4. Если это было последнее сообщение — обновляем LastMessage в Conversation
-            if (message.Id == message.Conversation?.LastMessageId)
+            if (conversation == null)
+            {
+                // Неконсистентные данные: сообщение есть, а строки чата нет. Soft delete ниже всё равно
+                // выполнится, но денормализацию LastMessage обновлять негде.
+                _logger.LogWarning("DeleteMessage: беседа {ConversationId} не найдена в БД при удалении сообщения {MessageId}", id, messageId);
+            }
+            else if (message.Id == conversation.LastMessageId)
             {
                 // Найти предыдущее сообщение
                 var prevMessage = await _db.Messages
@@ -1890,27 +1948,26 @@ namespace IDMChat.Controllers
                     .OrderByDescending(m => m.Id)
                     .FirstOrDefaultAsync(ct);
 
-                var chat = message.Conversation;
-                var allMemberIds = chat.Members.Select(m => m.UserId.ToString()).ToList();
+                var allMemberIds = conversation.Members.Select(m => m.UserId.ToString()).ToList();
 
                 var conversationUpdatedDto = new ConversationUpdatedDto
                 {
-                    id = chat.Id,
-                    type = chat.Type.ToString().ToLower(),
-                    name = chat.Name,
-                    avatar_url = chat.AvatarUrl ?? "",
+                    id = conversation.Id,
+                    type = conversation.Type.ToString().ToLower(),
+                    name = conversation.Name,
+                    avatar_url = conversation.AvatarUrl ?? "",
                     last_message = null,
                     updated_at = message.UpdatedAt.Value
                 };
 
                 if (prevMessage != null)
                 {
-                    message.Conversation.LastMessageId = prevMessage.Id;
-                    message.Conversation.LastMessageText = prevMessage.Text.Length > 100
+                    conversation.LastMessageId = prevMessage.Id;
+                    conversation.LastMessageText = prevMessage.Text.Length > 100
                         ? prevMessage.Text[..100] + "..."
                         : prevMessage.Text;
-                    message.Conversation.LastMessageSenderId = prevMessage.SenderId;
-                    message.Conversation.LastMessageCreatedAt = prevMessage.CreatedAt;
+                    conversation.LastMessageSenderId = prevMessage.SenderId;
+                    conversation.LastMessageCreatedAt = prevMessage.CreatedAt;
 
                     var attachments = await _db.FileAttachments
                         .Where(a => a.MessageId == prevMessage.Id)
@@ -1939,7 +1996,7 @@ namespace IDMChat.Controllers
                     var lastMessagePreview = new LastMessageDto
                     {
                         id = prevMessage.Id,
-                        text = message.Conversation.LastMessageText ?? "",
+                        text = conversation.LastMessageText ?? "",
                         type = prevMessage.Type.ToString().ToLower(),
                         sender_id = prevMessage.SenderId,
                         sender_name = _userCache.GetUser(prevMessage.SenderId)?.DisplayName ?? "ошибка получения имени ",
@@ -1951,13 +2008,12 @@ namespace IDMChat.Controllers
                 }
                 else
                 {
-                    message.Conversation.LastMessageId = null;
-                    message.Conversation.LastMessageText = null;
-                    message.Conversation.LastMessageSenderId = null;
-                    message.Conversation.LastMessageCreatedAt = null;
-
+                    conversation.LastMessageId = null;
+                    conversation.LastMessageText = null;
+                    conversation.LastMessageSenderId = null;
+                    conversation.LastMessageCreatedAt = null;
                 }
-                if (message.Conversation.Type == ConversationType.direct)
+                if (conversation.Type == ConversationType.direct)
                 {
                     var otherUserId = await _db.ConversationMembers.Where(cm => cm.ConversationId == id).Select(x => x.UserId)
                     .FirstOrDefaultAsync(u => u != userId, ct);
@@ -1975,7 +2031,7 @@ namespace IDMChat.Controllers
                     await _hubContext.Clients.Users(allMemberIds)
                         .SendAsync("conversation_updated", conversationUpdatedDto, ct);
                 }
-                message.Conversation.UpdatedAt = DateTime.UtcNow;
+                conversation.UpdatedAt = DateTime.UtcNow;
             }
 
             await _db.SaveChangesAsync(ct);
@@ -1991,7 +2047,8 @@ namespace IDMChat.Controllers
             });
 
             // Находим всех участников чата, у которых это сообщение ещё не прочитано
-            var membersDataToUpdate = await _db.ConversationMembers
+            // AsTracking обязателен: ниже мы уменьшаем UnreadCount и сохраняем изменения.
+            var membersDataToUpdate = await _db.ConversationMembers.AsTracking()
                 .Where(cm => cm.ConversationId == id
                              && (cm.LastReadMessageId == null || cm.LastReadMessageId < messageId))
                 .Select(cm => new
@@ -2044,6 +2101,159 @@ namespace IDMChat.Controllers
             }
 
             return NoContent();
+        }
+
+        /// <summary>
+        /// Удалить сразу несколько своих сообщений в чате (soft delete, частичный успех):
+        /// свои и не удалённые сообщения из пачки удаляются, остальные попадают в skipped_ids.
+        /// </summary>
+        [HttpPost("{id}/messages/delete")]
+        public async Task<IActionResult> DeleteMessages(Guid id, [FromBody] DeleteMessagesRequest request, CancellationToken ct = default)
+        {
+            var userId = HttpContext.GetCurrentUserId();
+
+            // 1. Валидация пачки
+            if (request?.message_ids == null || request.message_ids.Count == 0)
+                return BadRequest(new { error = new { code = "MESSAGE_IDS_EMPTY", message = "Список сообщений пуст" } });
+
+            var distinctIds = request.message_ids.Distinct().ToList();
+            if (distinctIds.Count > 30)
+                return BadRequest(new { error = new { code = "LIMIT_EXCEEDED_MAX_30", message = "Можно удалить не более 30 сообщений за раз" } });
+
+            // 2. Только участник чата
+            var isMember = await _db.ConversationMembers
+                .AnyAsync(cm => cm.ConversationId == id && cm.UserId == userId, ct);
+            if (!isMember)
+                return NotFound(new { error = new { code = "NOT_MEMBER", message = "Вы не участник чата" } });
+
+            // 3. Из пачки берём только свои не удалённые сообщения (частичный успех: остальное — в skipped)
+            var deletableIds = await _db.Messages
+                .Where(m => m.ConversationId == id && distinctIds.Contains(m.Id) && !m.IsDeleted && m.SenderId == userId)
+                .Select(m => m.Id)
+                .ToListAsync(ct);
+
+            var skippedIds = distinctIds.Where(i => !deletableIds.Contains(i)).ToList();
+
+            if (deletableIds.Count == 0)
+                return Ok(new DeleteMessagesResult { deleted_ids = new List<long>(), skipped_ids = skippedIds });
+
+            var now = DateTime.UtcNow;
+
+            // 4. Soft delete пачкой (один UPDATE вместо N)
+            await _db.Messages
+                .Where(m => m.ConversationId == id && deletableIds.Contains(m.Id) && !m.IsDeleted)
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(m => m.IsDeleted, true)
+                    .SetProperty(m => m.UpdatedAt, now), ct);
+
+            // 5. Если среди удалённых было последнее сообщение — пересчитываем LastMessage чата
+            var conversation = await _db.Conversations
+                .AsTracking()
+                .Include(c => c.Members)
+                .FirstOrDefaultAsync(c => c.Id == id, ct);
+
+            bool lastMessageAffected = conversation != null
+                && conversation.LastMessageId.HasValue
+                && deletableIds.Contains(conversation.LastMessageId.Value);
+
+            if (conversation == null)
+            {
+                _logger.LogWarning("DeleteMessages: беседа {ConversationId} не найдена в БД при удалении {Count} сообщений", id, deletableIds.Count);
+            }
+            else if (lastMessageAffected)
+            {
+                // Удалённые уже помечены IsDeleted — берём верхнее из оставшихся
+                var prevMessage = await _db.Messages
+                    .Where(m => m.ConversationId == id && !m.IsDeleted)
+                    .OrderByDescending(m => m.Id)
+                    .FirstOrDefaultAsync(ct);
+
+                conversation.LastMessageId = prevMessage?.Id;
+                conversation.LastMessageText = prevMessage != null
+                    ? (prevMessage.Text.Length > 100 ? prevMessage.Text[..100] + "..." : prevMessage.Text)
+                    : null;
+                conversation.LastMessageSenderId = prevMessage?.SenderId;
+                conversation.LastMessageCreatedAt = prevMessage?.CreatedAt;
+                conversation.UpdatedAt = now;
+            }
+
+            await _db.SaveChangesAsync(ct);
+
+            // 6. Инвалидируем кэш и шлём message_deleted на каждое удалённое (совместимо с одиночным удалением)
+            _chatCache.Invalidate(id);
+
+            foreach (var deletedId in deletableIds)
+            {
+                await _hubContext.Clients.Group(id.ToString()).SendAsync("message_deleted", new
+                {
+                    id = deletedId,
+                    conversation_id = id
+                }, ct);
+            }
+
+            // 7. conversation_updated персонально каждому онлайн-участнику (только если LastMessage изменился)
+            if (lastMessageAffected)
+            {
+                foreach (var memberId in conversation.Members.Select(m => m.UserId).ToList())
+                {
+                    var dtoForMember = await BuildConversationUpdatedDto(conversation, memberId, ct);
+                    var connectionId = _userCache.GetConnectionId(memberId);
+                    if (!string.IsNullOrEmpty(connectionId))
+                    {
+                        _ = _hubContext.Clients.Client(connectionId).SendAsync("conversation_updated", dtoForMember, ct);
+                    }
+                }
+            }
+
+            // 8. Счётчики непрочитанных: у каждого участника уменьшаем на число удалённых, которые он не читал
+            var membersData = await _db.ConversationMembers.AsTracking()
+                .Where(cm => cm.ConversationId == id)
+                .Select(cm => new
+                {
+                    MemberEntity = cm,
+                    UserId = cm.UserId,
+                    LastReadMessageId = cm.LastReadMessageId,
+                    UnreadMentionIds = _db.Messages
+                        .Where(m => m.ConversationId == id
+                                 && !m.IsDeleted
+                                 && (cm.LastReadMessageId == null || m.Id > cm.LastReadMessageId)
+                                 && m.Mentions.Any(mention => mention.UserId == cm.UserId))
+                        .OrderBy(m => m.Id)
+                        .Select(m => m.Id.ToString())
+                        .ToList()
+                })
+                .ToListAsync(ct);
+
+            foreach (var item in membersData)
+            {
+                int unreadDeleted = deletableIds.Count(d => item.LastReadMessageId == null || d > item.LastReadMessageId.Value);
+                if (unreadDeleted > 0)
+                    item.MemberEntity.UnreadCount = Math.Max(0, item.MemberEntity.UnreadCount - unreadDeleted);
+            }
+
+            await _db.SaveChangesAsync(ct);
+
+            foreach (var item in membersData)
+            {
+                var connectionId = _userCache.GetConnectionId(item.UserId);
+                if (!string.IsNullOrEmpty(connectionId))
+                {
+                    _ = _hubContext.Clients.Client(connectionId).SendAsync("unread_count_updated", new
+                    {
+                        conversation_id = id,
+                        unread_count = item.MemberEntity.UnreadCount,
+                        last_read_message_id = item.LastReadMessageId?.ToString()
+                    }, ct);
+
+                    _ = _hubContext.Clients.Client(connectionId).SendAsync("unread_mentions_updated", new UnreadMentionsUpdatedPayload
+                    {
+                        conversation_id = id,
+                        unread_mention_ids = item.UnreadMentionIds
+                    }, ct);
+                }
+            }
+
+            return Ok(new DeleteMessagesResult { deleted_ids = deletableIds, skipped_ids = skippedIds });
         }
 
         /// <summary>
@@ -2441,6 +2651,9 @@ namespace IDMChat.Controllers
                 reaction = response
             });
 
+            // Если реакция стояла на последнем сообщении — обновляем списки чатов участников
+            await SendConversationUpdatedIfLastMessageAsync(conversationId, messageId);
+
             return Ok(response);
         }
 
@@ -2478,7 +2691,41 @@ namespace IDMChat.Controllers
                 userId = currentUserId
             });
 
+            // Если реакция снималась с последнего сообщения — обновляем списки чатов участников
+            await SendConversationUpdatedIfLastMessageAsync(conversationId, messageId);
+
             return NoContent(); // 204 по ТЗ
+        }
+
+        /// <summary>
+        /// Если реакция менялась на ПОСЛЕДНЕМ сообщении чата — рассылаем conversation_updated
+        /// персонально всем участникам. Clients.User доставляет событие на ВСЕ подключённые сессии
+        /// пользователя, включая сессии с открытым списком чатов, которые не вызывали JoinConversation.
+        /// Payload собирается стандартным BuildConversationUpdatedDto: полный last_message с актуальным
+        /// массивом reactions, персональные unread_count/упоминания; время сообщения (updated_at)
+        /// и порядок чатов не меняются — реакции не трогают UpdatedAt ни сообщения, ни беседы.
+        /// </summary>
+        private async Task SendConversationUpdatedIfLastMessageAsync(Guid conversationId, long messageId, CancellationToken ct = default)
+        {
+            var conversation = await _db.Conversations.AsNoTracking()
+                .FirstOrDefaultAsync(c => c.Id == conversationId, ct);
+
+            // Обновление отправляем только если реакция менялась на последнем сообщении чата
+            if (conversation == null || conversation.LastMessageId != messageId)
+                return;
+
+            var memberIds = await _db.ConversationMembers
+                .Where(cm => cm.ConversationId == conversationId)
+                .Select(cm => cm.UserId)
+                .ToListAsync(ct);
+
+            foreach (var memberId in memberIds)
+            {
+                // Персональный DTO под каждого получателя: его счётчики, имя собеседника для direct-чатов,
+                // актуальные реакции последнего сообщения (реакция уже сохранена/удалена в БД)
+                var dtoForMember = await BuildConversationUpdatedDto(conversation, memberId, ct);
+                _ = _hubContext.Clients.User(memberId.ToString()).SendAsync("conversation_updated", dtoForMember, ct);
+            }
         }
 
         // 10.3 Получить список реакций на сообщение
@@ -2836,13 +3083,27 @@ namespace IDMChat.Controllers
                 return StatusCode(403, new { error = new { code = "ACCESS_DENIED", message = "Вы не являетесь участником этого чата" } });
             }
 
-            // 3. Формируем выражение для полнотекстового индекса MSSQL (Регистронезависимость гарантируется СУБД)
-            string formattedFtsQuery = $"\"{trimmedQuery}*\"";
+            // 3. Поиск: полнотекстовый индекс ИДЁТ В ПАРЕ С LIKE.
+            //    FTS даёт совпадения по словоформам (стемминг), НО не видит стоп-слова — например,
+            //    «получено» для русского движка является Noise Word и вообще не попадает в индекс,
+            //    поэтому CONTAINS "полу*" ничего не находит. LIKE '%...%' гарантирует поиск
+            //    произвольной подстроки в исходном тексте (в т.ч. внутри стоп-слов).
+            var ftsTerm = string.Concat(trimmedQuery.Where(c => char.IsLetterOrDigit(c) || char.IsWhiteSpace(c))).Trim();
+            bool useFts = !string.IsNullOrEmpty(ftsTerm);
+            string formattedFtsQuery = $"\"{ftsTerm}*\"";
+
+            // Экранируем wildcard-символы LIKE, чтобы поиск был буквальным
+            var escapedForLike = trimmedQuery
+                .Replace("[", "[[]")
+                .Replace("%", "[%]")
+                .Replace("_", "[_]");
+            var likePattern = $"%{escapedForLike}%";
 
             // Базовый LINQ-запрос для поиска совпадений по контенту
             var baseQuery = _db.Messages
                 .Where(m => m.ConversationId == id && !m.IsDeleted && m.Type == MessageType.Text) // Ищем только текстовые по ТЗ (фаза 1)
-                .Where(m => EF.Functions.Contains(m.Text, formattedFtsQuery));
+                .Where(m => (useFts && EF.Functions.Contains(m.Text, formattedFtsQuery))
+                            || EF.Functions.Like(m.Text, likePattern));
 
             // 4. Считаем общее количество совпадений в чате (для счетчика "N из M")
             var totalCount = await baseQuery.CountAsync(ct);
