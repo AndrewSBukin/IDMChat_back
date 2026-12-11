@@ -1,4 +1,4 @@
-using FirebaseAdmin.Messaging;
+﻿using FirebaseAdmin.Messaging;
 using IDMChat.DTO;
 using IDMChat.Hubs;
 using IDMChat.Models;
@@ -525,6 +525,18 @@ namespace IDMChat.Services
         }
 
         /// <summary>
+        /// Детерминированный синтетический внешний id беседы для автомаппинга.
+        /// Диапазон больших отрицательных чисел не пересекается с реальными Telegram-идами.
+        /// </summary>
+        private static string BuildAutoExternalChatId(Guid conversationId)
+        {
+            var bytes = conversationId.ToByteArray();
+            // & long.MaxValue вместо Math.Abs: не бросает OverflowException при long.MinValue.
+            long raw = BitConverter.ToInt64(bytes, 0) & long.MaxValue;
+            return "-" + (9000000000000000L + raw % 900000000000000L).ToString();
+        }
+
+        /// <summary>
         /// Обработка bot-команд (пользователь ввёл "/..." или нажал кнопку инлайн-клавиатуры):
         /// 1. Пересылаем событие в ИДМ (POST /api/chatbot/command).
         /// 2. Скрываем клавиатуру у сообщения: сбрасываем KeyboardJson в БД и шлём message_updated с keyboard=null.
@@ -547,7 +559,46 @@ namespace IDMChat.Services
                         .FirstOrDefaultAsync(ct);
 
                     if (string.IsNullOrEmpty(externalChatId))
-                        _logger.LogDebug("my-debug bot-command: ВНИМАНИЕ ExternalChatMappings не содержит беседу {ConversationId} — chat_id будет null, ИДМ не сможет маршрутизировать команду", task.ConversationId);
+                    {
+                        // Автомаппинг: у беседы нет внешнего id — создаём детерминированный синтетический,
+                        // чтобы команды доходили до ИДМ с реальным chat_id, а ответы ИДМ могли вернуться
+                        // в эту же беседу (SendExternalMessage ищет маппинг по ExternalChatId).
+                        externalChatId = BuildAutoExternalChatId(task.ConversationId);
+                        try
+                        {
+                            db.ExternalChatMappings.Add(new ExternalChatMapping
+                            {
+                                ExternalChatId = externalChatId,
+                                ConversationId = task.ConversationId
+                            });
+                            await db.SaveChangesAsync(ct);
+                            _logger.LogDebug("my-debug bot-command: создан автомаппинг {ExternalChatId} для беседы {ConversationId}",
+                                externalChatId, task.ConversationId);
+                        }
+                        catch (Exception mappingEx)
+                        {
+                            // Гонка: параллельная команда в той же беседе уже создала маппинг — берём его.
+                            _logger.LogWarning(mappingEx, "my-debug bot-command: не удалось создать автомаппинг для беседы {ConversationId}, пробуем прочитать существующий", task.ConversationId);
+                            try
+                            {
+                                externalChatId = await db.ExternalChatMappings
+                                    .Where(m => m.ConversationId == task.ConversationId)
+                                    .Select(m => m.ExternalChatId)
+                                    .FirstOrDefaultAsync(ct);
+                            }
+                            catch (Exception reReadEx)
+                            {
+                                // БД недоступна и на перечитывании — не роняем весь батч.
+                                _logger.LogError(reReadEx, "my-debug bot-command: не удалось прочитать автомаппинг для беседы {ConversationId}", task.ConversationId);
+                                continue;
+                            }
+                            if (string.IsNullOrEmpty(externalChatId))
+                            {
+                                _logger.LogError("my-debug bot-command: маппинг для беседы {ConversationId} отсутствует — команда не будет доставлена в ИДМ", task.ConversationId);
+                                continue;
+                            }
+                        }
+                    }
 
                     // 2. IDM ID отправителя команды
                     var senderIdmId = await db.Users
